@@ -11,6 +11,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape, quoteattr
+from lib.ai_chat2.jobs import answer_models, document_contexts, document_name
 
 
 # ============================================================
@@ -71,11 +72,27 @@ def _inline(text):
 # ============================================================
 def sections(job):
     yield job['title'], 'title'
-    context = job.get('doc_context')
-    if context and context.get('text'):
-        yield '前提文書', 'heading'
-        yield context['text'], 'body'
+    models = answer_models(job)
+    providers = {'openai': 'OpenAI', 'azure': 'Azure OpenAI', 'gemini': 'Gemini'}
+    model_labels = [
+        f'{providers.get(provider, provider)} / {model}' if provider else model
+        for provider, model in models
+    ]
+    if model_labels:
+        yield '使用モデル：' + '、'.join(dict.fromkeys(model_labels)), 'metadata'
+    documents = document_contexts(job)
+    if documents:
+        # 出力は保存内容全体を保管するため，未選択の資料も状態を付けて載せる．
+        # 現在の選択状態であり，過去の全回答で使用したと断定しない．
+        yield 'セット済みの前提文書（出力時の選択状態）', 'heading'
+        for document in documents:
+            status = '選択中' if document['enabled'] else '未選択'
+            yield document_name(document) + ' ／ ' + status, 'subheading'
+            if (document.get('meta') or {}).get('truncated'):
+                yield '先頭部分のみ保存されています（読込み時の文字数上限による省略）。', 'metadata'
+            yield document['text'], 'body'
     turn = 0
+    answer_index = 0
     for message in job['messages']:
         role = message['role']
         if role == 'user':
@@ -84,6 +101,9 @@ def sections(job):
             turn += 1
         label = {'user': 'ユーザーの質問', 'assistant': 'AIの回答', 'system': 'システム'}[role]
         yield f'{max(turn, 1)}．{label}', 'heading'
+        if role == 'assistant':
+            yield '使用モデル：' + model_labels[answer_index], 'metadata'
+            answer_index += 1
         yield message['content'], 'body'
         search = message.get('search') or {}
         if not search.get('sources_in_text') and search.get('sources'):
@@ -191,6 +211,13 @@ def make_docx(job):
             paragraph.paragraph_format.space_before = Pt(4 if gap else 0)
             paragraph.paragraph_format.space_after = Pt(1 if references else 3)
         _word_inline(paragraph, text)
+        if kind == 'metadata':
+            paragraph.paragraph_format.keep_with_next = True
+            paragraph.paragraph_format.space_before = Pt(0)
+            paragraph.paragraph_format.space_after = Pt(4)
+            for run in paragraph.runs:
+                run.font.size = Pt(9)
+                run.font.color.rgb = RGBColor(80, 80, 80)
     out = BytesIO()
     document.save(out)
     return out.getvalue()
@@ -273,10 +300,12 @@ def make_pdf(job):
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, HRFlowable
     font = _pdf_font()
     styles = {}
-    for kind, size in [('title', 17), ('heading', 12), ('subheading', 11), ('body', 10)]:
-        styles[kind] = ParagraphStyle(kind, fontName=font if kind == 'body' else font + '-Bold', fontSize=size,
+    for kind, size in [('title', 17), ('heading', 12), ('subheading', 11), ('body', 10), ('metadata', 9)]:
+        plain = kind in ('body', 'metadata')
+        styles[kind] = ParagraphStyle(kind, fontName=font if plain else font + '-Bold', fontSize=size,
             leading=size * 1.35, wordWrap='CJK', splitLongWords=True,
-            textColor=colors.black, spaceBefore=8 if kind != 'body' else 0,
+            textColor=colors.HexColor('#505050') if kind == 'metadata' else colors.black,
+            spaceBefore=0 if plain else 8,
             spaceAfter=4 if kind != 'body' else 3, keepWithNext=kind != 'body')
     story = []
     for text, kind, gap, references in _blocks(job):
@@ -290,7 +319,7 @@ def make_pdf(job):
         if kind == 'body':
             style = ParagraphStyle('body_item', parent=style,
                 spaceBefore=4 if gap else 0, spaceAfter=1 if references else 3)
-        story.append(Paragraph(_pdf_inline(text, heading_bold=kind != 'body'), style))
+        story.append(Paragraph(_pdf_inline(text, heading_bold=kind not in ('body', 'metadata')), style))
     if not story:
         story.append(Spacer(1, 1))
     out = BytesIO()
