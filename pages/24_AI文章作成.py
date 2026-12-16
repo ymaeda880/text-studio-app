@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-# pages/24_AI文章作成.py
+# projects/text_studio_project/text_studio_app/pages/24_AI文章作成.py
+# 最大出力トークンの初期値は数値入力欄だけで指定し、再実行時は入力値を維持する。
 # ============================================================
 # 📝 文章作成（テンプレ準拠 / GPT・Gemini 共通）
 #
@@ -133,7 +134,6 @@ K_LAST_RUN_ID = f"{PAGE_NAME}__last_run_id"
 st.session_state.setdefault(K_MODEL_KEY, DEFAULT_TEXT_MODEL_KEY)
 st.session_state.setdefault(K_SYSTEM, "あなたは丁寧な日本語で文章を作成するアシスタントです。")
 st.session_state.setdefault(K_ADDITIONAL, "")
-st.session_state.setdefault(K_MAX_OUT_TOK, 4000)
 
 st.session_state.setdefault(K_LAST_ANSWER, "")
 st.session_state.setdefault(K_LAST_IN_TOK, None)
@@ -259,7 +259,7 @@ with st.sidebar:
         "最大出力トークン（上限）",
         min_value=256,
         max_value=20000,
-        value=int(st.session_state.get(K_MAX_OUT_TOK) or 4000),
+        value=4000,
         step=256,
         key=K_MAX_OUT_TOK,
         help="※ backend が対応している場合のみ上限として有効。推計や概算表示はしません。",
