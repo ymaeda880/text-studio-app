@@ -6,10 +6,10 @@
 # ✅ 新テンプレ準拠（正本）：
 # - page_session_heartbeat でログイン/heartbeat
 # - busy_run で ai_runs.db を必ず記録
-# - AI呼び出しは common_lib.ai.routing（providers 直叩き禁止）
+# - AI呼び出しは common_lib.ai.routing_with_status（providers 直叩き禁止）
 # - tokens/cost は「返ってきた範囲」で busy/UI に反映（推計しない）
 # - 後処理（tokens/cost/busy反映）は common_lib.busy.apply_text_result に寄せる
-# - 実行サマリは render_run_summary_compact（テンプレと同じ“顔”）
+# - 分割・再試行を含む各呼出しの実績を合算
 #
 # UI方針：
 # - use_container_width は使わない
@@ -25,6 +25,8 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 import sys
+import hashlib
+from html import escape
 from typing import Any
 from io import BytesIO
 
@@ -70,16 +72,7 @@ from common_lib.ui.page_header import render_standard_page_header
 # common_lib（AI実行管理）
 # - busy_run / 実行サマリ / usage反映
 # ============================================================
-from common_lib.busy import busy_run
-from common_lib.busy.apply_text_result import apply_text_result_to_busy
-from common_lib.ui import render_run_summary_compact
-from common_lib.ai.usage_extract import extract_text_in_out_tokens
-
-# ============================================================
-# common_lib（AI routing / model）
-# - providers 直叩き禁止
-# ============================================================
-from common_lib.ai.routing import call_text
+from lib.proofreading.capacity_proof import Job, Part, Planner
 from common_lib.ai.models import TEXT_MODEL_CATALOG, DEFAULT_TEXT_MODEL_KEY
 from common_lib.ui.model_picker import render_text_model_picker
 
@@ -119,10 +112,8 @@ from lib.text_loaders import (
 # lib（校正プロンプト）
 # ============================================================
 from lib.proofreading.prompts import (
-    COMMON_PROMPT,
     MODE_DEFS,
     build_system_prompt,
-    get_analyze_instruction,
 )
 
 # ============================================================
@@ -140,7 +131,6 @@ from lib.proofreading.ui_utils import (
     display_pdf_bytes,
     inject_proof_table_css,
     md_table_to_html,
-    to_numbered_lines,
 )
 
 # ============================================================
@@ -200,7 +190,7 @@ render_proofreading_help_expander(
 # ============================================================
 DEFAULT_MODEL_KEY = DEFAULT_TEXT_MODEL_KEY
 DEFAULT_MODE = "通常校正"
-INBOX_DEFAULT_MODE = "解析文書校正（通常校正）"
+PROOF_MODES = ("厳格校正", "通常校正", "簡易校正")
 INBOX_PAGE_SIZE = 8
 
 # ============================================================
@@ -208,38 +198,17 @@ INBOX_PAGE_SIZE = 8
 # ============================================================
 K_SRC_TEXT = "proof_src_text"
 K_SRC_NAME = "proof_src_name"
-K_DO_ANALYZE = "proof_do_analyze"
 
 st.session_state.setdefault(K_SRC_TEXT, "")
 st.session_state.setdefault(K_SRC_NAME, "")
-st.session_state.setdefault(K_DO_ANALYZE, False)
-
-# ============================================================
-# セッションキー（busy_run）
-# ============================================================
-K_LAST_RUN_ID = f"{PAGE_NAME}__last_run_id"
-K_LAST_RUN_ACTION = f"{PAGE_NAME}__last_run_action"
-
-st.session_state.setdefault(K_LAST_RUN_ID, "")
-st.session_state.setdefault(K_LAST_RUN_ACTION, "")
 
 # ============================================================
 # セッションキー（usage/cost：推計しない）
 # ============================================================
 K_LAST_IN_TOK = f"{PAGE_NAME}__last_in_tok"
 K_LAST_OUT_TOK = f"{PAGE_NAME}__last_out_tok"
-K_LAST_COST_OBJ = f"{PAGE_NAME}__last_cost_obj"
-K_LAST_MODEL = f"{PAGE_NAME}__last_model"
-K_LAST_PROVIDER = f"{PAGE_NAME}__last_provider"
-K_LAST_NOTE = f"{PAGE_NAME}__last_note"
-
 st.session_state.setdefault(K_LAST_IN_TOK, None)
 st.session_state.setdefault(K_LAST_OUT_TOK, None)
-st.session_state.setdefault(K_LAST_COST_OBJ, None)
-st.session_state.setdefault(K_LAST_MODEL, "")
-st.session_state.setdefault(K_LAST_PROVIDER, "")
-st.session_state.setdefault(K_LAST_NOTE, "")
-
 # ============================================================
 # セッションキー（生成済みレポート保持）
 # ============================================================
@@ -279,38 +248,11 @@ st.session_state.setdefault(K_MODEL_KEY, DEFAULT_MODEL_KEY)
 # ============================================================
 # セッションキー（サイドバー）
 # ============================================================
-st.session_state.setdefault("proof_mode", DEFAULT_MODE)
-st.session_state.setdefault("pasted_text", "")
+if st.session_state.get("proof_mode") not in PROOF_MODES:
+    st.session_state["proof_mode"] = DEFAULT_MODE
 st.session_state.setdefault("extra_user_prompt", "")
 
 
-def _on_change_input_method() -> None:
-    # ------------------------------------------------------------
-    # 入力方式の切替に応じてモードを自動セット
-    # ------------------------------------------------------------
-    m = st.session_state.get(K_INPUT_METHOD, INPUT_PASTE)
-    if m == INPUT_INBOX:
-        st.session_state["proof_mode"] = INBOX_DEFAULT_MODE
-    else:
-        st.session_state["proof_mode"] = DEFAULT_MODE
-
-
-# 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩
-# ============================================================
-# helper関数
-# ============================================================
-# 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩
-
-# ============================================================
-# helper：model_key -> (provider, model)
-# ============================================================
-def _parse_model_key(model_key: str) -> tuple[str, str]:
-    if ":" not in model_key:
-        return ("openai", model_key.strip())
-    p, m = model_key.split(":", 1)
-    return (p.strip(), m.strip())
-
-# ============================================================
 # helper：Gemini availability（テンプレ準拠）
 # - sidebar 再描画ごとの import を避けるためキャッシュ
 # ============================================================
@@ -324,53 +266,10 @@ def _gemini_available() -> bool:
         return False
 
 # ============================================================
-# helper：Inbox bytes -> text
-# ============================================================
-def _decode_text_bytes(b: bytes) -> str:
-    try:
-        return b.decode("utf-8")
-    except UnicodeDecodeError:
-        return b.decode("utf-8", errors="replace")
-
-
-# ============================================================
-# helper：番号付きプレビュー（pagingなし）
-# ============================================================
-def _render_numbered_preview_no_paging(lines: list[str]) -> str:
-    return "\n".join([f"[{(i + 1):04d}] {lines[i]}" for i in range(len(lines))])
-
-
-# ============================================================
-# 解析プロンプト表示（expander）
-# ============================================================
-# def render_policy_preview(*, mode: str) -> str:
-#     analyze_base = get_analyze_instruction(mode)
-
-#     with st.expander("🧭 解析プロンプト設定（クリックで展開）", expanded=False):
-#         tab3, tab1, tab2 = st.tabs(["✍️ 追加プロンプト", "🧭 System", "📋 共通方針"])
-
-#         with tab1:
-#             st.markdown("#### 🧭 解析プロンプト（解析モード）")
-#             st.code(analyze_base, language="markdown")
-
-#         with tab2:
-#             st.markdown("#### 📋 共通方針（毎回付与）")
-#             st.code(COMMON_PROMPT.strip(), language="markdown")
-
-#         with tab3:
-#             st.markdown("#### ✍️ 追加プロンプト（任意）")
-#             extra = st.text_area(
-#                 "追加プロンプトを入力",
-#                 key="extra_user_prompt",
-#                 placeholder="例）外来語はカタカナ優先。製品名や固有名詞は原文どおりに保持。",
-#                 height=100,
-#             ) or ""
-#             return extra
-
 # ============================================================
 # 追加プロンプト入力
 # ============================================================
-def render_policy_preview(*, mode: str) -> str:
+def render_policy_preview() -> str:
 
     return (
         st.text_area(
@@ -399,7 +298,7 @@ with st.sidebar:
     # - Gemini の有効/無効をページ側で厳密判定しない（表示は常に可能）
     # - 実行時エラーは common_lib 側で扱う
     # ------------------------------------------------------------
-    _ = render_text_model_picker(
+    model_key = render_text_model_picker(
         title="🧠 使用モデル選択",
         catalog=TEXT_MODEL_CATALOG,
         session_key=K_MODEL_KEY,
@@ -411,12 +310,12 @@ with st.sidebar:
     # ------------------------------------------------------------
     # 解析モード
     # ------------------------------------------------------------
-    st.caption("「解析モード」は，word解析で作成した中間ファイルを構成するときは，「解析文書校正」を選択してください．")
+    st.caption("通常の文章には「通常校正」をお使いください．")
     st.radio(
         "🛠 解析モード",
-        options=list(MODE_DEFS.keys()),
+        options=PROOF_MODES,
         key="proof_mode",
-        help="\n\n".join([f"・{k}: {v['desc']}" for k, v in MODE_DEFS.items()]),
+        help="\n\n".join([f"・{k}: {MODE_DEFS[k]['desc']}" for k in PROOF_MODES]),
     )
 
 
@@ -431,7 +330,25 @@ with st.sidebar:
 # ============================================================
 st.divider()
 #st.markdown("##### プロンプトの追加設定（任意）")
-extra_prompt = render_policy_preview(mode=st.session_state["proof_mode"])
+extra_prompt = render_policy_preview()
+mode = st.session_state["proof_mode"]
+try:
+    planner = Planner(model_key, build_system_prompt(mode=mode, extra=extra_prompt))
+except ValueError as exc:
+    st.warning(str(exc))
+    st.stop()
+with st.sidebar.expander("詳細情報（モデルと送信容量）", expanded=False):
+    st.caption("モデルの上限（単位：トークン）")
+    if planner.limits.context_tokens:
+        st.caption(f"入出力合計上限　{planner.limits.context_tokens:,}")
+    if planner.limits.input_tokens:
+        st.caption(f"入力上限　{planner.limits.input_tokens:,}")
+    st.caption(f"最大出力トークン　{planner.output:,}")
+    st.divider()
+    st.caption(f"1回の入力目安　{planner.budget:,}")
+    st.caption("推定入力の20％と2,048トークンの余裕を確保しています．")
+    st.caption("推定方法　" + ("tiktoken（o200k_base）" if planner.enc else "文字種別の概算"))
+    details = st.container()
 
 st.divider()
 st.subheader("① 校正文章の設定")
@@ -450,9 +367,9 @@ input_result = render_input_source(
     upload_types=["docx", "txt", "pdf"],
     inbox_kinds=None,
     inbox_extensions=["docx", "txt", "pdf"],
-    input_label="入力方法　(InBoxのファイルを校正するときは「inboxから」を選択してください．)",
+    input_label="入力方法",
     paste_label="ここに本文を貼り付け",
-    upload_label=".docx / .txt / .pdf をアップロード",
+    upload_label=".txt / .pdf / .docx をアップロード",
     #confirm_button_label="① 解析",
     inbox_page_size=INBOX_PAGE_SIZE,
 )
@@ -467,17 +384,6 @@ if not input_result.confirmed:
 
 st.divider()
 st.subheader("② 文章校正")
-run_clicked = st.button(
-    "文章校正",
-    type="primary",
-    key=f"{PAGE_NAME}__run_proof",
-)
-
-
-# if not run_clicked:
-#     st.stop()
-
-
 current_mode = st.session_state.get("proof_mode", DEFAULT_MODE)
 st.markdown(
     f"""
@@ -514,12 +420,8 @@ st.session_state.setdefault(
     "",
 )
 
-input_sig = (
-    f"{input_result.source_type}|"
-    f"{input_result.file_name}|"
-    f"{len(input_result.data_bytes or b'')}|"
-    f"{len(input_result.text or '')}"
-)
+payload = (input_result.text or "").encode("utf-8") if input_result.source_type == "paste" else input_result.data_bytes or b""
+input_sig = (sub, input_result.source_type, input_result.file_name, hashlib.sha256(payload).hexdigest())
 
 if (
     input_result.confirmed
@@ -540,11 +442,6 @@ if (
     st.session_state[K_LAST_PDF_NAME] = ""
     st.session_state[K_LAST_DOCX_NAME] = ""
     st.session_state[K_LAST_REPORT_ORIGIN] = {}
-
-    #st.session_state[K_LAST_ACCEPTED_INPUT_SIG] = input_sig
-
-    src_text_new = ""
-    used_file_name_new = input_result.file_name or "input.txt"
 
     src_text_new = ""
     used_file_name_new = input_result.file_name or "input.txt"
@@ -623,219 +520,130 @@ if (
     # ------------------------------------------------------------
     st.session_state[K_SRC_TEXT] = str(src_text_new or "").strip()
     st.session_state[K_SRC_NAME] = used_file_name_new
-    st.session_state[K_DO_ANALYZE] = True
     st.session_state[K_LAST_ACCEPTED_INPUT_SIG] = input_sig
 
 # ============================================================
 # 解析の実行
 # ============================================================
-plan_md: str = ""
-numbered_preview: str = ""
-
-# ------------------------------------------------------------
-# プレビュー表示テキスト
-# - 確定（K_SRC_TEXT）があればそれを表示
-# - 無ければ、ファイル候補（K_FILE_CAND_TEXT）を表示
-# ------------------------------------------------------------
 confirmed_text = str(st.session_state.get(K_SRC_TEXT) or "").strip()
-preview_text = confirmed_text
 
-if preview_text:
-    lines = to_numbered_lines(preview_text)
+used_file_name = st.session_state[K_SRC_NAME]
+if used_file_name.lower().endswith(".docx"):
+    st.info("Wordから本文と表内の文字を取り出します．表の位置や構造を考慮する場合は「Word校正」をお使いください．")
+elif used_file_name.lower().endswith(".pdf"):
+    st.info("PDFから読み取れたテキストを校正します．画像内の文字は対象外です．")
 
-    st.markdown("##### 行番号付きプレビュー（テキスト表示）")
-    st.text_area(
-        "原文（番号付きプレビュー）",
-        value=_render_numbered_preview_no_paging(lines),
-        height=260,
-        label_visibility="collapsed",
-    )
+original = Part(confirmed_text.replace("\r\n", "\n").replace("\r", "\n"))
+numbered_preview = original.numbered()
+st.markdown("##### 行番号付きプレビュー")
+st.text_area("原文（番号付きプレビュー）", value=numbered_preview, height=260,
+             label_visibility="collapsed", disabled=True)
 
-# ------------------------------------------------------------
-# 解析実行フラグ
-# - 「文章校正」ボタンを押したら、同じ入力でも再実行できるようにする
-# - 入力確定時の K_DO_ANALYZE は初回入力処理用として残す
-# ------------------------------------------------------------
-want_analyze = bool(run_clicked)
+# 同じ入力・モデル・指示での再描画や再開に限り、計算済みの計画を使う。
+key = (input_sig, model_key, mode, planner.system, planner.budget, planner.output, bool(planner.enc))
+work_key = f"{PAGE_NAME}__proof_work"
+work = st.session_state.get(work_key)
+if not work or work["key"] != key:
+    size = planner.size(original)
+    try:
+        parts = planner.plan(original, size)
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
+    work = dict(key=key, parts=parts, size=size, job=None)
+    st.session_state[work_key] = work
+    st.session_state[K_LAST_PLAN_MD] = ""
 
-# ------------------------------------------------------------
-# 何も結果が無い場合だけ停止
-# ------------------------------------------------------------
-if (
-    not run_clicked
-    and not st.session_state.get(K_LAST_PLAN_MD)
-):
-    st.stop()
+parts = work["parts"]
+job = work["job"]
+with details:
+    st.caption(f"本文の推定トークン数（行番号込み）　{work['size']:,}")
+    st.caption(f"1回の本文枠　{planner.capacity:,}")
+    st.caption(f"本文枠に対する全文の割合　{work['size']/planner.capacity:.1%}")
+    st.caption(f"当初の校正予定　{len(parts)}回")
+
+resume = job is not None and bool(job.pending)
+notice = st.empty()
+if resume:
+    notice.warning(f"校正は未完了です．完了した{job.done}部分を保持しています．残り{len(job.pending)}部分を再開できます．")
+else:
+    notice.caption("全文を一度に校正します．" if len(parts) == 1 else
+               f"長い文章のため，{len(parts)}回に分けて校正し，結果を一つにまとめます．")
+want_analyze = st.button("校正を再開" if resume else "文章校正", type="primary", key=f"{PAGE_NAME}__run_proof")
+
+
+def format_total(job, field, fmt, unit=""):
+    value = job.total(field)
+    if value is not None:
+        return format(value, fmt) + unit
+    known = [r[field] for r in job.records if r.get(field) is not None]
+    return format(sum(known), fmt) + unit + "（取得分のみ）" if known else "未取得"
+
+
+def show_usage(job):
+    st.caption(f"AI呼び出し {len(job.records)}回（再試行を含む）　"
+               f"費用 {format_total(job, 'jpy', ',.2f', '円')} ／ {format_total(job, 'usd', '.6f', 'ドル')}　"
+               f"処理時間 {format_total(job, 'seconds', '.1f', '秒')}")
+    with st.expander("利用実績の詳細", expanded=False):
+        st.caption(f"{model_key}　入力 {format_total(job, 'input', ',d')} ／ 出力 {format_total(job, 'output', ',d')} トークン")
+        for i, row in enumerate(job.records, 1):
+            st.caption(f"{i}回目　入力 {row.get('input') if row.get('input') is not None else '—'} ／ "
+                       f"出力 {row.get('output') if row.get('output') is not None else '—'}　"
+                       f"費用 {row.get('jpy') if row.get('jpy') is not None else '—'} 円")
+
 
 if want_analyze:
-
-    # ------------------------------------------------------------
-    # 解析の正本は「確定（K_SRC_TEXT）」のみ
-    # - プレビュー用の lines（preview_text由来）とは別に作る
-    # ------------------------------------------------------------
-    src_text = str(st.session_state.get(K_SRC_TEXT) or "").strip()
-    used_file_name = str(st.session_state.get(K_SRC_NAME) or "input.txt")
-    lines = to_numbered_lines(src_text)
-
-    # ------------------------------------------------------------
-    # model_key -> provider/model（テンプレ準拠）
-    # ------------------------------------------------------------
-    model_key = str(st.session_state.get(K_MODEL_KEY) or DEFAULT_MODEL_KEY)
-    provider, chosen_model = _parse_model_key(model_key)
-    if not provider or not chosen_model:
-        st.error(f"モデル指定が不正です: {model_key}")
-        st.stop()
-
-    # ------------------------------------------------------------
-    # 直近表示を初期化（推計しない）
-    # ------------------------------------------------------------
-    st.session_state[K_LAST_MODEL] = chosen_model
-    st.session_state[K_LAST_PROVIDER] = provider
-    st.session_state[K_LAST_IN_TOK] = None
-    st.session_state[K_LAST_OUT_TOK] = None
-    st.session_state[K_LAST_COST_OBJ] = None
-    st.session_state[K_LAST_NOTE] = ""
-    st.session_state[K_LAST_RUN_ID] = ""
-    st.session_state[K_LAST_RUN_ACTION] = ""
-
-    # ------------------------------------------------------------
-    # 生成済みレポートをクリア
-    # - 再実行時に前回のPDF/Wordが残らないようにする
-    # ------------------------------------------------------------
+    if not resume:
+        job = Job(parts.copy())
+        work["job"] = job
+    st.session_state[K_LAST_PLAN_MD] = ""
     st.session_state[K_LAST_PDF_BYTES] = None
     st.session_state[K_LAST_DOCX_BYTES] = None
-    st.session_state[K_LAST_PDF_NAME] = ""
-    st.session_state[K_LAST_DOCX_NAME] = ""
     st.session_state[K_LAST_REPORT_ORIGIN] = {}
+    bar = st.progress(0.0)
+    status = st.empty()
 
-    # ------------------------------------------------------------
-    # System / prompt（ページ責務：方針の組み立て）
-    # ------------------------------------------------------------
-    mode = str(st.session_state.get("proof_mode") or DEFAULT_MODE)
+    def progress(done, total, part):
+        bar.progress(done / total)
+        status.write(f"校正中（{done+1} / {total}）　{part.first}～{part.last}行"
+                     + ("　容量に合わせて再分割しました．" if part.depth else ""))
 
-    system_prompt = build_system_prompt(
-        mode=mode,
-        extra=str(extra_prompt or ""),
-    )
-
-    numbered_preview = _render_numbered_preview_no_paging(lines)
-
-    prompt = (
-        "次の文章を解析し、校正方針（ページ/行/理由）を Markdown 表で出力してください。\n"
-        "Markdown表以外は出力しないでください。\n\n"
-        "【追加指示（任意）】\n"
-        f"{(extra_prompt or '').strip()}\n\n"
-        "【原文（行番号付き）】\n"
-        f"{numbered_preview}\n"
-    )
-
-    # ------------------------------------------------------------
-    # AI 実行（busy_run）＋ 後処理は正本へ（apply_text_result_to_busy）
-    # ------------------------------------------------------------
     try:
-        with busy_run(
-            projects_root=PROJECTS_ROOT,
-            user_sub=str(sub),
-            app_name=str(APP_NAME),
-            page_name=str(PAGE_NAME),
-            task_type="text",
-            provider=provider,
-            model=chosen_model,
-            meta={
-                "feature": "proofreading_policy",
-                "action": "analyze_policy",
-                "input_method": str(input_result.source_type),
-                "input_chars": len(src_text or ""),
-                "lines": len(lines),
-                "mode": mode,
-            },
-        ) as br:
-            st.session_state[K_LAST_RUN_ID] = br.run_id
-            st.session_state[K_LAST_RUN_ACTION] = "analyze_policy"
-
-            with st.spinner("解析中（校正方針を抽出）…"):
-                res = call_text(
-                    provider=provider,
-                    model=chosen_model,
-                    prompt=prompt,
-                    system=system_prompt,
-                    temperature=None,
-                    max_output_tokens=None,
-                    extra=None,
-                )
-
-            plan_md = (getattr(res, "text", "") or "").strip()
-
-            # ------------------------------------------------------------
-            # 校正結果を保持
-            # ------------------------------------------------------------
-            st.session_state[K_LAST_PLAN_MD] = plan_md
-            st.session_state[K_LAST_NUMBERED_PREVIEW] = numbered_preview
-            st.session_state[K_LAST_USED_FILE_NAME] = used_file_name
-            st.session_state[K_LAST_MODE] = mode
-            st.session_state[K_LAST_CHOSEN_MODEL] = model_key
-
-            # ------------------------------------------------------------
-            # 新しい結果でレポート再生成
-            # ------------------------------------------------------------
-            st.session_state[K_LAST_PDF_BYTES] = None
-            st.session_state[K_LAST_DOCX_BYTES] = None
-            st.session_state[K_LAST_PDF_NAME] = ""
-            st.session_state[K_LAST_DOCX_NAME] = ""
-            st.session_state[K_LAST_REPORT_ORIGIN] = {}
-
-            pp = apply_text_result_to_busy(
-                br=br,
-                res=res,
-                extract_text_in_out_tokens=extract_text_in_out_tokens,
-                note_ok="ok",
-                note_no_usage="no_usage",
-                note_no_cost="no_cost",
-            )
-
-            st.session_state[K_LAST_IN_TOK] = pp.in_tokens
-            st.session_state[K_LAST_OUT_TOK] = pp.out_tokens
-            st.session_state[K_LAST_COST_OBJ] = pp.cost_obj
-            st.session_state[K_LAST_NOTE] = pp.note
-
-    except Exception as e:
-        st.error(f"実行に失敗しました: {e}")
+        job.run(planner, busy_args=dict(projects_root=PROJECTS_ROOT, user_sub=str(sub),
+                app_name=APP_NAME, page_name=PAGE_NAME),
+                meta=dict(feature="proofreading_policy", action="analyze_policy",
+                          input_method=input_result.source_type, input_chars=len(original.text),
+                          lines=original.last, mode=mode), progress=progress)
+    except Exception as exc:
+        part = job.pending[0]
+        status.error(f"{part.first}～{part.last}行の校正が未完了です．{exc}")
+        st.info("同じ入力と設定でボタンをもう一度押すと，未完了の部分から再開します．")
+        show_usage(job)
         st.stop()
 
-# ============================================================
-# 校正結果表示
-# - session_state を正本にする
-# - rerun後も結果・実行サマリ・保存ボタンを残す
-# ============================================================
-if st.session_state.get(K_LAST_PLAN_MD):
+    notice.empty()
+    bar.progress(1.0)
+    status.success(f"校正が完了しました．指摘は{len(job.rows):,}件です．")
+    st.session_state[K_LAST_PLAN_MD] = job.table()
+    st.session_state[K_LAST_NUMBERED_PREVIEW] = numbered_preview
+    st.session_state[K_LAST_USED_FILE_NAME] = used_file_name
+    st.session_state[K_LAST_MODE] = mode
+    st.session_state[K_LAST_CHOSEN_MODEL] = model_key
+    st.session_state[K_LAST_IN_TOK] = job.total("input")
+    st.session_state[K_LAST_OUT_TOK] = job.total("output")
 
-    if want_analyze:
-        st.success("解析が完了しました。行番号/理由つきで方針を表示します。")
-
-    st.subheader("📋 校正方針")
-
-    html_table = md_table_to_html(
-        st.session_state[K_LAST_PLAN_MD]
-    )
-
+if job is None:
+    st.stop()
+if job.pending:
+    show_usage(job)
+    st.stop()
+st.subheader("📋 校正方針")
+if job.rows:
     inject_proof_table_css()
-
-    st.markdown(
-        html_table,
-        unsafe_allow_html=True,
-    )
-
-    render_run_summary_compact(
-        projects_root=PROJECTS_ROOT,
-        run_id=st.session_state.get(K_LAST_RUN_ID),
-        model=st.session_state.get(K_LAST_MODEL),
-        in_tokens=st.session_state.get(K_LAST_IN_TOK),
-        out_tokens=st.session_state.get(K_LAST_OUT_TOK),
-        cost=st.session_state.get(K_LAST_COST_OBJ),
-        note=str(st.session_state.get(K_LAST_NOTE) or ""),
-        show_divider=True,
-    )
-
+    st.markdown(md_table_to_html(escape(st.session_state[K_LAST_PLAN_MD], quote=False)), unsafe_allow_html=True)
+else:
+    st.info("今回の校正で指摘はありませんでした．")
+show_usage(job)
 
 # ============================================================
 # ダウンロード / Inbox保存
@@ -876,24 +684,27 @@ if st.session_state.get(K_LAST_PLAN_MD):
     fx = get_default_usd_jpy()
     usd_jpy = float(fx.usd_jpy)
 
-    def _format_cost_lines_stub(*args: Any, **kwargs: Any) -> list[str]:
-        return ["概算: —（このレポートでは推計しません）"]
+    def _format_cost_lines(*args: Any, **kwargs: Any) -> list[str]:
+        return ["AI利用料金　" + format_total(job, "jpy", ",.2f", "円")]
 
     if not st.session_state.get(K_LAST_PDF_BYTES):
-        pdf_bytes = build_policy_pdf_bytes_core(
-            original_numbered_preview=str(st.session_state.get(K_LAST_NUMBERED_PREVIEW) or ""),
-            plan_md=str(st.session_state.get(K_LAST_PLAN_MD) or ""),
-            model=str(st.session_state.get(K_LAST_CHOSEN_MODEL) or ""),
-            mode=str(st.session_state.get(K_LAST_MODE) or ""),
-            extra_prompt=str(st.session_state.get("extra_user_prompt") or ""),
-            src_name=str(st.session_state.get(K_LAST_USED_FILE_NAME) or "pasted_text.txt"),
-            usage_summary=usage_summary,
-            usd_jpy=usd_jpy,
-            format_cost_lines=_format_cost_lines_stub,
-        )
+        try:
+            pdf_bytes = build_policy_pdf_bytes_core(
+                original_numbered_preview=escape(str(st.session_state.get(K_LAST_NUMBERED_PREVIEW) or ""), quote=False),
+                plan_md=escape(str(st.session_state.get(K_LAST_PLAN_MD) or ""), quote=False),
+                model=str(st.session_state.get(K_LAST_CHOSEN_MODEL) or ""),
+                mode=str(st.session_state.get(K_LAST_MODE) or ""),
+                extra_prompt=escape(str(st.session_state.get("extra_user_prompt") or ""), quote=False),
+                src_name=escape(str(st.session_state.get(K_LAST_USED_FILE_NAME) or "pasted_text.txt"), quote=False),
+                usage_summary=usage_summary,
+                usd_jpy=usd_jpy,
+                format_cost_lines=_format_cost_lines,
+            )
 
-        st.session_state[K_LAST_PDF_BYTES] = pdf_bytes
-        st.session_state[K_LAST_PDF_NAME] = f"{file_stub}.pdf"
+            st.session_state[K_LAST_PDF_BYTES] = pdf_bytes
+            st.session_state[K_LAST_PDF_NAME] = f"{file_stub}.pdf"
+        except Exception as exc:
+            st.warning(f"PDFを生成できませんでした．Word形式をご利用ください．{exc}")
 
     if not st.session_state.get(K_LAST_DOCX_BYTES):
         data_docx, ext = build_policy_docx_bytes_core(
@@ -905,7 +716,7 @@ if st.session_state.get(K_LAST_PLAN_MD):
             src_name=str(st.session_state.get(K_LAST_USED_FILE_NAME) or "pasted_text.txt"),
             usage_summary=usage_summary,
             usd_jpy=usd_jpy,
-            format_cost_lines=_format_cost_lines_stub,
+            format_cost_lines=_format_cost_lines,
         )
 
         st.session_state[K_LAST_DOCX_BYTES] = data_docx
@@ -1033,10 +844,3 @@ if st.session_state.get(K_LAST_PLAN_MD):
 
             except IngestFailed as e:
                 st.error(f"❌ Inbox への保存に失敗しました: {e}")
-        
-# ------------------------------------------------------------
-# 何も入力が無いときだけ案内を出す
-# ------------------------------------------------------------
-if (not preview_text) and (not want_analyze):
-    st.info("入力（📝/📁/📥）から本文を指定して『① 解析』を実行してください。")
-
